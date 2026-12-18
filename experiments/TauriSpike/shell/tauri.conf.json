@@ -1,0 +1,8 @@
+{
+  "productName": "Sockseek",
+  "version": "0.0.0",
+  "identifier": "io.sockseek.desktop.spike",
+  "build": { "frontendDist": "./empty" },
+  "app": { "windows": [], "security": { "csp": null } },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}

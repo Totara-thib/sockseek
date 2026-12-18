@@ -1,0 +1,7 @@
+{
+  "identifier": "default",
+  "description": "The daemon's own pages, loaded from a remote origin, may reach the shell.",
+  "windows": ["main"],
+  "remote": { "urls": ["http://127.0.0.1:*", "http://localhost:*"] },
+  "permissions": ["core:default", "notification:default", "allow-report", "allow-set-visible", "allow-tray-cycle"]
+}
