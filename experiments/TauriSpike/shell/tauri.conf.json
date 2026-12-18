@@ -1,8 +1,20 @@
 {
   "productName": "Sockseek",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "identifier": "io.sockseek.desktop.spike",
   "build": { "frontendDist": "./empty" },
   "app": { "windows": [], "security": { "csp": null } },
-  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNGQUE4MEM4ODM5RjU2MkIKUldRclZwK0R5SUNxUDE4UnRqaGpMSlNLNURuOEZuOTlNK2lvYktCVGVXMG93ZTl1VDd5VUFUNzcK",
+      "endpoints": ["http://127.0.0.1:8765/latest.json"],
+      "dangerousInsecureTransportProtocol": true
+    }
+  }
 }

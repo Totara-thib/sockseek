@@ -86,7 +86,14 @@
     await send({ phase: 'search', firstRowMs, completeMs, rows: rows(), domNodes: document.querySelectorAll('*').length });
     await send({ phase: 'scroll', ...await scrollTest() });
 
-    const loadMoreMs = [];
+    const loadMoreMs = [], requestMs = [], longTaskMs = [];
+    // Where a slow click spends its time: waiting for the daemon, or blocking the main thread.
+    const observed = [];
+    for (const type of ['resource', 'longtask']) {
+      try { new PerformanceObserver(list => observed.push(...list.getEntries())).observe({ type }); } catch { /* not in this engine */ }
+    }
+    const spent = (type, since) => Math.round(observed.filter(entry => entry.entryType === type && entry.startTime >= since)
+      .reduce((total, entry) => total + entry.duration, 0));
     // Rows mount progressively, so wait for each page to finish before the next.
     for (let expected = rows() + 100; expected <= rowsTarget && button('Load more'); expected += 100) {
       const clicked = performance.now();
@@ -94,8 +101,10 @@
       await until(() => rows() >= expected);
       await frame(); await frame();
       loadMoreMs.push(Math.round(performance.now() - clicked));
+      await sleep(0); // observer callbacks
+      requestMs.push(spent('resource', clicked)); longTaskMs.push(spent('longtask', clicked));
     }
-    await send({ phase: 'load-more', loadMoreMs, rows: rows(), domNodes: document.querySelectorAll('*').length });
+    await send({ phase: 'load-more', loadMoreMs, requestMs, longTaskMs, rows: rows(), domNodes: document.querySelectorAll('*').length });
     await send({ phase: 'scroll', ...await scrollTest() });
 
     // Force a full style and layout pass over the long list, as a theme switch or resize would.

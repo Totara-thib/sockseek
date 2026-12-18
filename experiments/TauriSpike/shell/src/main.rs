@@ -5,6 +5,7 @@ use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_updater::UpdaterExt;
 
 #[tauri::command]
 fn report(line: String) {
@@ -59,11 +60,30 @@ fn show(app: &AppHandle) {
     }
 }
 
+/// What the autostart plugin has registered right now: Run values on Windows, .desktop files elsewhere.
+fn autostart_entries(app: &AppHandle) -> Vec<String> {
+    if cfg!(windows) {
+        let run = r"HKCU\Software\Microsoft\Windows\CurrentVersion";
+        [format!(r"{run}\Run"), format!(r"{run}\Explorer\StartupApproved\Run")]
+            .iter()
+            .filter_map(|key| std::process::Command::new("reg").args(["query", key]).output().ok())
+            .flat_map(|output| String::from_utf8_lossy(&output.stdout).lines().map(|line| line.trim().to_owned()).collect::<Vec<_>>())
+            .filter(|line| line.to_lowercase().contains("sockseek") && !line.starts_with("HKEY"))
+            .collect()
+    } else {
+        let Ok(config) = app.path().config_dir() else { return Vec::new() };
+        std::fs::read_dir(config.join("autostart"))
+            .map(|dir| dir.flatten().map(|file| file.file_name().to_string_lossy().into_owned()).filter(|file| file == "Sockseek.desktop").collect())
+            .unwrap_or_default()
+    }
+}
+
 fn main() {
     let url: tauri::Url = std::env::args().nth(1).expect("pass the daemon URL").parse().expect("URL");
     let probe = std::env::var("SPIKE_PROBE").ok().map(|path| std::fs::read_to_string(path).expect("probe script"));
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .invoke_handler(tauri::generate_handler![report, set_visible, tray_cycle])
         .manage(Target { url: url.clone(), probe })
@@ -87,12 +107,26 @@ fn main() {
             if std::env::var_os("SPIKE_AUTOSTART").is_some() {
                 let autostart = app.autolaunch();
                 let enabled = autostart.enable().and_then(|_| autostart.is_enabled());
-                let entry = app.path().config_dir()?.join("autostart");
-                let files: Vec<_> = std::fs::read_dir(&entry)
-                    .map(|dir| dir.flatten().map(|file| file.file_name().to_string_lossy().into_owned()).collect())
-                    .unwrap_or_default();
+                let created = autostart_entries(app.handle());
                 let disabled = autostart.disable();
-                println!("SPIKE {{\"phase\":\"autostart\",\"enabled\":\"{enabled:?}\",\"disabled\":\"{disabled:?}\",\"created\":{}}}", files.iter().any(|file| file == "Sockseek.desktop"));
+                let remaining = autostart_entries(app.handle());
+                println!("SPIKE {{\"phase\":\"autostart\",\"enabled\":\"{enabled:?}\",\"disabled\":\"{disabled:?}\",\"created\":{created:?},\"remaining\":{remaining:?}}}");
+            }
+            if std::env::var_os("SPIKE_UPDATE").is_some() {
+                // On Windows a successful install ends this process; the installer starts the new version.
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let current = handle.package_info().version.to_string();
+                    let outcome = match handle.updater().expect("updater").check().await {
+                        Ok(Some(update)) => {
+                            println!("SPIKE {{\"phase\":\"update-found\",\"from\":\"{current}\",\"to\":\"{}\"}}", update.version);
+                            format!("{:?}", update.download_and_install(|_, _| {}, || {}).await)
+                        }
+                        Ok(None) => format!("up to date at {current}"),
+                        Err(error) => format!("check failed: {error}"),
+                    };
+                    println!("SPIKE {{\"phase\":\"update\",\"outcome\":{outcome:?}}}");
+                });
             }
             Ok(())
         })

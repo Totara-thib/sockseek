@@ -4,7 +4,8 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
+import { freemem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const [engine = 'tauri', fixture = 'large-music-search'] = process.argv.slice(2);
@@ -27,35 +28,51 @@ for (const command of ['webui-settings:flat:dark:track:relevance', fixture]) {
   await ready;
 }
 
-function processTree(root) {
-  const parents = new Map();
-  for (const entry of readdirSync('/proc')) {
-    if (!/^\d+$/.test(entry)) continue;
-    try {
-      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      parents.set(Number(entry), { parent: Number(fields[1]), ticks: Number(fields[11]) + Number(fields[12]),
-        name: stat.slice(stat.indexOf('(') + 1, stat.lastIndexOf(')')) });
-    } catch { /* exited */ }
-  }
-  const tree = [];
-  const visit = pid => { const info = parents.get(pid); if (!info) return; tree.push({ pid, ...info });
-    for (const [child, { parent }] of parents) if (parent === pid) visit(child); };
+// Windows process sampling. procs.ps1 streams a snapshot of every process four times a
+// second; the watchdog and the memory samples read the latest one.
+// Memory is private working set; CPU is user + kernel time in 100 ns units.
+const userDataMarker = 'io.sockseek.desktop.spike'; // WebView2's user data folder is named after the shell's identifier
+const sampler = spawn('pwsh', ['-NoProfile', '-NonInteractive', '-File', here('procs.ps1'), userDataMarker], { stdio: ['ignore', 'pipe', 'inherit'] });
+let snapshot, finishing = false;
+const snapshotWaiters = [];
+const started = new Map(); // pid -> creation time of every process this script started
+createInterface({ input: sampler.stdout }).on('line', line => {
+  const { p, w } = JSON.parse(line);
+  snapshot = { at: Date.now(), webViews: w,
+    processes: new Map(p.map(([pid, parent, name, privateKb, cpu, created]) => [pid, { pid, parent, name, privateKb, cpu, created }])) };
+  for (const { pid, created } of processTree(process.pid, true)) started.set(pid, created);
+  for (const resolve of snapshotWaiters.splice(0)) resolve();
+});
+sampler.on('exit', () => { if (!finishing) killAll('the process sampler exited'); });
+const nextSnapshot = () => new Promise(resolve => snapshotWaiters.push(resolve));
+/** The root and its descendants; with webViews, also the shell's WebView2 processes found by user data folder. */
+function processTree(root, webViews = false) {
+  const tree = new Map();
+  const visit = pid => {
+    const info = snapshot.processes.get(pid);
+    if (!info || tree.has(pid)) return;
+    tree.set(pid, info);
+    // A parent ID can be reused after its process exits, so a child is never older than its parent.
+    for (const child of snapshot.processes.values()) if (child.parent === pid && child.created >= info.created) visit(child.pid);
+  };
   visit(root);
-  return tree;
+  const descendants = tree.size;
+  if (webViews) for (const pid of snapshot.webViews) visit(pid);
+  return Object.assign([...tree.values()], { outsideTree: tree.size - descendants });
 }
 function sample(root) {
   const byName = {};
-  let pssKb = 0, ticks = 0;
-  for (const { pid, name, ticks: used } of processTree(root)) {
-    try {
-      const kb = Number(/^Pss:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8'))[1]);
-      pssKb += kb; ticks += used;
-      byName[name] = Math.round(((byName[name] ?? 0) * 1024 + kb) / 1024);
-    } catch { /* exited or not readable */ }
+  let privateKb = 0, cpu = 0;
+  const tree = processTree(root, engine === 'tauri');
+  for (const { name, privateKb: kb, cpu: used } of tree) {
+    privateKb += kb; cpu += used;
+    byName[name] = Math.round(((byName[name] ?? 0) * 1024 + kb) / 1024);
   }
-  return { pssMb: Math.round(pssKb / 1024), ticks, byName };
+  return { privateMb: Math.round(privateKb / 1024), cpu, byName, processes: tree.length, webViewProcessesOutsideTree: tree.outsideTree };
 }
+const stillRunning = () => !snapshot ? [] : [...started].filter(([pid, created]) => pid !== process.pid && snapshot.processes.get(pid)?.created === created)
+  .map(([pid]) => snapshot.processes.get(pid));
+await nextSnapshot();
 
 const results = { engine, fixture, phases: [], lowestAvailableMb: Infinity, peakTreeMb: 0 };
 const rowsTarget = Number(process.env.SPIKE_ROWS ?? 1000);
@@ -65,16 +82,20 @@ const target = `${url}/jobs#spike-rows=${rowsTarget}${process.env.SPIKE_TRAY ? '
 // memory falls below the floor, the tree grows past its cap, or time runs out.
 const floorMb = Number(process.env.SPIKE_FLOOR_MB ?? 3000), capMb = Number(process.env.SPIKE_CAP_MB ?? 3000);
 function killAll(reason) {
-  for (const { pid } of processTree(process.pid).slice(1)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  finishing = true;
+  const keep = reason ? [] : processTree(sampler.pid).map(({ pid }) => pid); // the sampler stays for the leftover check
+  for (const { pid } of stillRunning()) if (!keep.includes(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
   if (reason) { console.log(`ABORTED: ${reason}`, JSON.stringify(results)); process.exit(2); }
 }
 setInterval(() => {
-  const availableMb = Math.round(Number(/^MemAvailable:\s+(\d+)/m.exec(readFileSync('/proc/meminfo', 'utf8'))[1]) / 1024);
+  if (finishing) return;
+  const availableMb = Math.round(freemem() / 2 ** 20); // available physical memory on Windows
+  if (Date.now() - snapshot.at > 5_000) killAll('the process sampler stalled');
   results.lowestAvailableMb = Math.min(results.lowestAvailableMb, availableMb);
   const tree = sample(process.pid);
-  results.peakTreeMb = Math.max(results.peakTreeMb, tree.pssMb);
+  results.peakTreeMb = Math.max(results.peakTreeMb, tree.privateMb);
   if (availableMb < floorMb) killAll(`available memory ${availableMb} MB; tree ${JSON.stringify(tree.byName)}`);
-  if (tree.pssMb > capMb) killAll(`process tree at ${tree.pssMb} MB: ${JSON.stringify(tree.byName)}`);
+  if (tree.privateMb > capMb) killAll(`process tree at ${tree.privateMb} MB: ${JSON.stringify(tree.byName)}`);
 }, 250);
 process.on('uncaughtException', error => killAll(String(error.stack)));
 process.on('unhandledRejection', error => killAll(String(error?.stack ?? error)));
@@ -87,7 +108,13 @@ const finished = new Promise(resolve => {
     console.log(engine, JSON.stringify(message));
     results.phases.push(message);
     if (message.phase === 'boot') { await sleep(4_000); results.idleMemory = sample(root()); }
-    if (message.phase === 'loaded') { await sleep(4_000); results.loadedMemory = sample(root()); }
+    if (message.phase === 'loaded') {
+      await sleep(1_500);
+      // The toast is on screen now, if it is going to appear at all.
+      if (process.env.SPIKE_SHOT) spawn('pwsh', ['-NoProfile', '-Command', 'Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $s=[Windows.Forms.SystemInformation]::VirtualScreen; $b=[Drawing.Bitmap]::new($s.Width,$s.Height); [Drawing.Graphics]::FromImage($b).CopyFromScreen($s.Location,[Drawing.Point]::Empty,$s.Size); $b.Save($env:SPIKE_SHOT)']);
+      await sleep(2_500);
+      results.loadedMemory = sample(root());
+    }
     if (message.phase === 'error') resolve();
     if (message.phase === 'destroyed' && !results.shellOnly) {
       results.shellOnly = [];
@@ -104,22 +131,24 @@ const finished = new Promise(resolve => {
       await sleep(seconds * 1000);
       const after = sample(root());
       results.hiddenMemory = after;
-      results.hiddenCpuPercentOfOneCore = Math.round((after.ticks - before.ticks) / seconds * 10) / 10; // 100 ticks/s
+      results.hiddenCpuPercentOfOneCore = Math.round((after.cpu - before.cpu) / 1e7 / seconds * 1000) / 10;
       resolve();
     }
   };
 });
 
 if (engine === 'tauri') {
-  const shell = spawn(here('shell/target/release/sockseek-desktop-spike'), [target],
+  const shell = spawn(process.env.SPIKE_SHELL ?? here('shell/target/release/sockseek-desktop-spike.exe'), [target],
     { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, SPIKE_PROBE: here('probe.js'), SPIKE_AUTOSTART: '1' } });
   createInterface({ input: shell.stdout }).on('line', line => { if (line.startsWith('SPIKE ')) void results.onLine(line.slice(6)); else console.log(line); });
   root = () => shell.pid;
   close = async () => { shell.kill(); };
 } else {
   const { chromium } = createRequire(`${webui}package.json`)('@playwright/test');
+  await nextSnapshot();
   const before = new Set(processTree(process.pid).map(({ pid }) => pid));
-  const browser = await chromium.launch({ headless: false, args: ['--window-size=1280,887'] });
+  const browser = await chromium.launch({ headless: false, args: ['--window-size=1264,853'] });
+  await nextSnapshot();
   const browserPid = processTree(process.pid).find(({ pid, parent }) => parent === process.pid && !before.has(pid)).pid;
   root = () => browserPid;
   const context = await browser.newContext({ viewport: null });
@@ -138,7 +167,11 @@ if (engine === 'tauri') {
 await finished;
 await close();
 killAll();
-daemon.stdin.end();
+await sleep(2_000);
+await nextSnapshot();
+const samplerTree = processTree(sampler.pid).map(({ pid }) => pid);
+results.leftovers = stillRunning().filter(({ pid }) => !samplerTree.includes(pid)).map(({ pid, name }) => `${name} ${pid}`);
+sampler.kill();
 delete results.onLine;
 writeFileSync(here(`results-${engine}.json`), JSON.stringify(results, null, 2));
 console.log(JSON.stringify(results, null, 2));
